@@ -1,4 +1,6 @@
 import math
+from datetime import datetime
+from pathlib import Path
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox, ttk
@@ -8,7 +10,10 @@ import numpy as np
 import pandas as pd
 from pandas.api import types as ptypes
 from matplotlib import pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+from matplotlib import gridspec
 from scipy import stats
 
 
@@ -33,6 +38,12 @@ class QualityApp(tk.Tk):
         self._raw_df: Optional[pd.DataFrame] = None
         self._analysis_df: Optional[pd.DataFrame] = None
         self._transformed_data: Optional[pd.Series] = None
+        self._range_series: Optional[pd.Series] = None
+        self._data_path: Optional[Path] = None
+        self._manual_entries: list[dict[str, object]] = []
+        self._out_of_control_mask: Optional[pd.Series] = None
+        self._normality_passed: Optional[bool] = None
+        self._chart_series: Optional[pd.Series] = None
 
         self.file_var = tk.StringVar()
         self.data_column_var = tk.StringVar()
@@ -46,6 +57,9 @@ class QualityApp(tk.Tk):
         self.upper_spec_var = tk.StringVar()
         self.start_date_var = tk.StringVar()
         self.end_date_var = tk.StringVar()
+        self.manual_status_var = tk.StringVar(value="")
+        self.manual_form_vars: dict[str, tk.StringVar] = {}
+        self._manual_entry_columns: list[str] = []
 
         self.normality_label_var = tk.StringVar(value="Normality: —")
 
@@ -57,25 +71,46 @@ class QualityApp(tk.Tk):
         container = ttk.Frame(self)
         container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-        control_frame = ttk.Frame(container)
+        content = ttk.Frame(container)
+        content.pack(fill=tk.BOTH, expand=True)
+
+        left_frame = ttk.Frame(content)
+        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        right_frame = ttk.Frame(content, width=320)
+        right_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(10, 0))
+
+        control_frame = ttk.Frame(left_frame)
         control_frame.pack(side=tk.TOP, fill=tk.X)
 
         self._build_file_controls(control_frame)
         self._build_data_controls(control_frame)
 
-        plot_frame = ttk.Frame(container)
+        plot_frame = ttk.Frame(left_frame)
         plot_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(10, 0))
 
-        self.figure, (self.ax_run, self.ax_hist) = plt.subplots(1, 2, figsize=(12, 5))
-        self.figure.tight_layout()
+        self.figure = Figure(figsize=(12, 6))
+        gs = gridspec.GridSpec(
+            2,
+            2,
+            figure=self.figure,
+            width_ratios=[3, 2],
+            height_ratios=[3, 1],
+            hspace=0.4,
+            wspace=0.3,
+        )
+        self.ax_run = self.figure.add_subplot(gs[0, 0])
+        self.ax_hist = self.figure.add_subplot(gs[:, 1])
+        self.ax_range = self.figure.add_subplot(gs[1, 0])
         self.canvas = FigureCanvasTkAgg(self.figure, master=plot_frame)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
-        stats_frame = ttk.Frame(container)
+        stats_frame = ttk.Frame(left_frame)
         stats_frame.pack(side=tk.TOP, fill=tk.X, pady=10)
 
         self._build_stats_tables(stats_frame)
-        self._build_suggestion_panel(container)
+        self._build_suggestion_panel(left_frame)
+        self._build_manual_entry_panel(right_frame)
 
     def _build_file_controls(self, parent: ttk.Frame) -> None:
         file_frame = ttk.LabelFrame(parent, text="Dataset")
@@ -196,6 +231,12 @@ class QualityApp(tk.Tk):
             row=5, column=0, columnspan=2, sticky="w", padx=5, pady=(6, 0)
         )
 
+        ttk.Button(
+            options_frame,
+            text="Export PDF report",
+            command=self._handle_export_report,
+        ).grid(row=6, column=0, columnspan=2, pady=(8, 0))
+
     def _build_stats_tables(self, parent: ttk.Frame) -> None:
         summary_frame = ttk.LabelFrame(parent, text="Summary statistics")
         summary_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
@@ -227,6 +268,41 @@ class QualityApp(tk.Tk):
         self.capability_tree.column("value", width=120)
         self.capability_tree.pack(fill=tk.BOTH, expand=True)
 
+    def _build_manual_entry_panel(self, parent: ttk.Frame) -> None:
+        panel = ttk.LabelFrame(parent, text="Manual data entry")
+        panel.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            panel,
+            text=(
+                "Add observations as tests complete. New rows are written back to the "
+                "source file using the same column layout."
+            ),
+            wraplength=280,
+            justify=tk.LEFT,
+        ).pack(anchor="w", padx=6, pady=(6, 8))
+
+        self.manual_form_frame = ttk.Frame(panel)
+        self.manual_form_frame.pack(fill=tk.X, padx=6)
+        self.manual_form_frame.columnconfigure(1, weight=1)
+
+        ttk.Button(panel, text="Add data", command=self._handle_add_manual_entry).pack(
+            pady=(10, 4)
+        )
+
+        ttk.Label(panel, textvariable=self.manual_status_var, foreground="green").pack(
+            anchor="w", padx=6, pady=(0, 6)
+        )
+
+        tree_frame = ttk.Frame(panel)
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+
+        self.manual_tree = ttk.Treeview(tree_frame, show="headings", height=12)
+        self.manual_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.manual_tree.yview)
+        self.manual_tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
     def _build_suggestion_panel(self, parent: ttk.Frame) -> None:
         suggestion_frame = ttk.LabelFrame(parent, text="Insights & suggestions")
         suggestion_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 10))
@@ -265,8 +341,183 @@ class QualityApp(tk.Tk):
         df = df.reset_index(drop=True)
 
         self._raw_df = df
+        self._data_path = Path(path)
         self.file_var.set(path)
         self._populate_column_selectors(df.columns)
+        self._manual_entries.clear()
+        self._refresh_manual_entries()
+        self.manual_status_var.set("")
+        self._run_analysis()
+
+    def _handle_export_report(self) -> None:
+        """Render the current analysis into a one-page PDF summary."""
+        if self._analysis_df is None or self._analysis_df.empty:
+            messagebox.showinfo("No analysis", "Run an analysis before exporting a report.")
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="Export PDF report",
+            defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf")],
+            initialfile="quality_analysis_report.pdf",
+        )
+        if not path:
+            return
+
+        y_series = self._analysis_df["value"] if "value" in self._analysis_df else pd.Series(dtype=float)
+        range_series = self._range_series
+        ooc_mask = self._out_of_control_mask
+        plot_series = self._chart_series if self._chart_series is not None else pd.Series(dtype=float)
+        if plot_series.empty and self._analysis_df is not None and not self._analysis_df.empty:
+            plot_series = self._build_plot_series(self._analysis_df["index"], y_series)
+        mode = self.group_mode_var.get()
+        lsl = self._parse_float(self.lower_spec_var.get())
+        usl = self._parse_float(self.upper_spec_var.get())
+        normality_passed = self._normality_passed if self._normality_passed is not None else True
+        filtered = bool(self.filter_column_var.get())
+        data_column = self.data_column_var.get() or "value"
+        ooc_series = (
+            ooc_mask.reindex(plot_series.index, fill_value=False)
+            if ooc_mask is not None and not plot_series.empty
+            else pd.Series(False, index=plot_series.index)
+        )
+        ooc_count = int(ooc_series.sum()) if not ooc_series.empty else 0
+
+        stats_summary = list(self._calculate_summary_statistics(y_series))
+        capability = self._calculate_capability(y_series, lsl, usl)
+        capability_summary = list(self._format_capability(capability))
+        suggestions = list(
+            self._generate_suggestions(
+                y_series,
+                normality_passed,
+                lsl,
+                usl,
+                capability,
+                filtered,
+                self._raw_df,
+                data_column,
+                ooc_count,
+            )
+        )
+
+        timeframe = self._build_timeframe_label(plot_series)
+
+        try:
+            fig = Figure(figsize=(11.69, 8.27))
+            gs = gridspec.GridSpec(
+                2,
+                2,
+                figure=fig,
+                width_ratios=[3, 2],
+                height_ratios=[3, 2],
+                wspace=0.35,
+                hspace=0.4,
+            )
+            ax_run = fig.add_subplot(gs[0, 0])
+            ax_hist = fig.add_subplot(gs[0, 1])
+            ax_range = fig.add_subplot(gs[1, 0])
+            ax_text = fig.add_subplot(gs[1, 1])
+            ax_text.axis("off")
+
+            self._draw_run_hist_range(
+                ax_run,
+                ax_hist,
+                ax_range,
+                plot_series,
+                range_series,
+                ooc_series,
+                mode,
+                lsl,
+                usl,
+            )
+
+            text_lines = [
+                f"Dataset: {Path(self.file_var.get()).name if self.file_var.get() else 'Manual'}",
+                f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+                f"Normality: {self.normality_label_var.get()}",
+                "",
+                "Summary statistics:",
+            ]
+            text_lines.extend([f"  • {metric}: {value}" for metric, value in stats_summary])
+            text_lines.append("")
+            text_lines.append("Capability indices:")
+            text_lines.extend([f"  • {metric}: {value}" for metric, value in capability_summary])
+            text_lines.append("")
+            text_lines.append("Recommendations:")
+            text_lines.extend([f"  • {line}" for line in suggestions])
+
+            ax_text.text(
+                0.0,
+                1.0,
+                "\n".join(text_lines),
+                va="top",
+                ha="left",
+                fontsize=9,
+            )
+
+
+            fig.suptitle(
+                f"Analysis of {data_column} for {timeframe}",
+                fontsize=16,
+                fontweight="bold",
+            )
+
+            with PdfPages(path) as pdf:
+                pdf.savefig(fig, bbox_inches="tight")
+            messagebox.showinfo("Report saved", f"Report saved to {path}")
+        except Exception as exc:  # pragma: no cover - GUI feedback path
+            messagebox.showerror("Export error", f"Could not create report:\n{exc}")
+
+    def _handle_add_manual_entry(self) -> None:
+        """Persist a manually entered observation into the working dataframe and file."""
+        if self._raw_df is None:
+            messagebox.showinfo("Load data", "Open a dataset before recording manual entries.")
+            return
+
+        data_column = self.data_column_var.get()
+        if not data_column:
+            messagebox.showinfo("Select column", "Choose a measurement column to map manual data.")
+            return
+
+        if not self._manual_entry_columns:
+            messagebox.showinfo("No columns", "Load a dataset to populate manual entry fields.")
+            return
+
+        # Collect values column-by-column so the manual form mirrors the dataset schema.
+        new_row: dict[str, object] = {}
+        for column in self._manual_entry_columns:
+            text = self.manual_form_vars[column].get().strip()
+            target_series = self._raw_df[column]
+            if not text:
+                new_row[column] = np.nan
+                continue
+            coerced = self._coerce_to_dtype(text, target_series, column)
+            if coerced is None:
+                return
+            new_row[column] = coerced
+
+        measurement_value = new_row.get(data_column)
+        if measurement_value is None or (isinstance(measurement_value, float) and math.isnan(measurement_value)):
+            messagebox.showwarning("Missing value", f"Enter a value for {data_column}.")
+            return
+
+        if self.index_column_var.get():
+            index_name = self.index_column_var.get()
+            index_val = new_row.get(index_name)
+            if (index_val is np.nan or index_val is None) and np.issubdtype(
+                self._raw_df[index_name].dtype, np.datetime64
+            ):
+                # Default to the current timestamp when an index datetime is omitted.
+                new_row[index_name] = pd.Timestamp(datetime.now())
+
+        self._raw_df = pd.concat([self._raw_df, pd.DataFrame([new_row])], ignore_index=True)
+        self._manual_entries.append(new_row)
+        self._refresh_manual_entries()
+
+        for var in self.manual_form_vars.values():
+            var.set("")
+        self.manual_status_var.set("Added observation and saved to dataset.")
+        self._save_dataset()
         self._run_analysis()
 
     def _populate_column_selectors(self, columns: Iterable[str]) -> None:
@@ -286,6 +537,8 @@ class QualityApp(tk.Tk):
         self.filter_value_combo.configure(values=[])
         self.filter_value_var.set("")
 
+        self._configure_manual_form(values)
+
     def _handle_filter_column_change(self, _event: tk.Event) -> None:
         if not self._raw_df is None and self.filter_column_var.get():
             column = self.filter_column_var.get()
@@ -301,6 +554,39 @@ class QualityApp(tk.Tk):
             self.filter_value_var.set("")
         self._run_analysis()
 
+    def _configure_manual_form(self, columns: Iterable[str]) -> None:
+        if not hasattr(self, "manual_form_frame"):
+            return
+        for child in self.manual_form_frame.winfo_children():
+            child.destroy()
+        self.manual_form_vars.clear()
+        self._manual_entry_columns = list(columns)
+        if not self._manual_entry_columns:
+            ttk.Label(self.manual_form_frame, text="Load a dataset to enable manual entry.").grid(
+                row=0, column=0, sticky="w"
+            )
+            self.manual_tree.configure(columns=())
+            return
+
+        # Mirror every column from the dataset so manual additions align perfectly with the schema.
+        for row_idx, column in enumerate(self._manual_entry_columns):
+            ttk.Label(self.manual_form_frame, text=column).grid(
+                row=row_idx, column=0, sticky="w", padx=(0, 6), pady=2
+            )
+            var = tk.StringVar()
+            self.manual_form_vars[column] = var
+            ttk.Entry(self.manual_form_frame, textvariable=var).grid(
+                row=row_idx, column=1, sticky="ew", pady=2
+            )
+        self.manual_form_frame.columnconfigure(1, weight=1)
+        self._configure_manual_tree(self._manual_entry_columns)
+
+    def _configure_manual_tree(self, columns: Iterable[str]) -> None:
+        self.manual_tree.configure(columns=columns)
+        for column in columns:
+            self.manual_tree.heading(column, text=column)
+            self.manual_tree.column(column, width=110, anchor=tk.W)
+
     # ----------------------------------------------------------- Analytics --
     def _run_analysis(self) -> None:
         if self._raw_df is None:
@@ -310,6 +596,7 @@ class QualityApp(tk.Tk):
             self._update_suggestions(["Select a data column to start analysis."])
             return
 
+        # 1) Filter the dataframe to the requested slice and clean obvious nulls.
         df = self._raw_df.copy()
         df = df.dropna(subset=[data_column])
 
@@ -350,24 +637,38 @@ class QualityApp(tk.Tk):
 
         mode = self.group_mode_var.get()
         group_column = self.group_column_var.get()
+        range_source: Optional[pd.Series] = None
         if mode == "grouped":
             if not group_column:
                 self._update_suggestions(["Select a grouping column or switch to individual mode."])
                 return
             df = df.dropna(subset=[group_column])
-            aggregations = {data_column: "mean"}
-            if index_column:
-                aggregations[index_column] = "first"
-            grouped = df.groupby([group_column]).agg(aggregations)
-            grouped = grouped.reset_index()
-            if index_column and index_column in grouped:
-                grouped = grouped.sort_values(index_column)
-            analysis_series = grouped[data_column]
-            index_series = (
-                grouped[index_column]
-                if index_column and index_column in grouped
-                else pd.Series(grouped.index, index=grouped.index, name="Sequence")
+            grouped_obj = df.groupby(group_column, dropna=True)
+            stats_df = grouped_obj[data_column].agg(["mean", "min", "max", "count"]).rename(
+                columns={"mean": "mean", "min": "min", "max": "max", "count": "count"}
             )
+            stats_df["range"] = stats_df["max"] - stats_df["min"]
+            if index_column:
+                stats_df["index"] = grouped_obj[index_column].first()
+            else:
+                stats_df["index"] = np.arange(len(stats_df))
+            stats_df = stats_df.reset_index()
+            if index_column and "index" in stats_df:
+                if np.issubdtype(stats_df["index"].dtype, np.datetime64) or ptypes.is_numeric_dtype(
+                    stats_df["index"]
+                ):
+                    stats_df = stats_df.sort_values("index")
+            analysis_series = pd.Series(
+                stats_df["mean"].values,
+                index=stats_df.index,
+                name=data_column,
+            )
+            index_series = pd.Series(
+                stats_df["index"].values,
+                index=stats_df.index,
+                name=index_column or "Sequence",
+            )
+            range_source = pd.Series(stats_df["range"].values, index=stats_df.index, name="Range")
         else:
             analysis_series = df[data_column]
             index_series = (
@@ -383,11 +684,11 @@ class QualityApp(tk.Tk):
             return
 
         numeric_series = pd.to_numeric(analysis_series, errors="coerce")
-        combined = pd.DataFrame({"index": index_series, "value": numeric_series})
-        combined = combined.dropna(subset=["value"])
+        combined = pd.DataFrame({"index": index_series, "value": numeric_series}).dropna(
+            subset=["value"]
+        )
         if index_column:
             combined = combined.dropna(subset=["index"])
-        if index_column:
             if np.issubdtype(combined["index"].dtype, np.datetime64) or ptypes.is_numeric_dtype(
                 combined["index"]
             ):
@@ -396,28 +697,53 @@ class QualityApp(tk.Tk):
             self._update_suggestions(["Selected column does not contain numeric values."])
             return
 
-        cleaned_df = combined
-
+        # 3) Apply the optional data transformation for downstream stats.
         transformation = self.transformation_var.get()
-        transformed, transform_note = self._apply_transformation(cleaned_df["value"], transformation)
+        transformed, transform_note = self._apply_transformation(combined["value"], transformation)
         self._transformed_data = transformed
-        self._analysis_df = cleaned_df.assign(transformed=transformed)
+        self._analysis_df = combined.assign(transformed=transformed)
 
         lsl = self._parse_float(self.lower_spec_var.get())
         usl = self._parse_float(self.upper_spec_var.get())
 
         normality_text, normality_passed = self._evaluate_normality(transformed)
+        self._normality_passed = normality_passed
         self.normality_label_var.set(normality_text + (f" ({transform_note})" if transform_note else ""))
 
-        self._render_plots(cleaned_df["index"], transformed, lsl, usl)
-        stats_summary = self._calculate_summary_statistics(transformed)
+        # 4) Aggregate the plotting series (daily averages when dates are present).
+        plot_series = self._build_plot_series(combined["index"], combined["value"])
+        if plot_series.empty:
+            self._update_suggestions(["Not enough data to plot after aggregation."])
+            self._clear_plots()
+            self._clear_tables()
+            return
+
+        # 5) Build the appropriate range chart companion series.
+        range_series = self._build_range_series(plot_series, mode, range_source)
+        self._chart_series = plot_series
+        self._range_series = range_series
+
+        # 6) Flag any statistical control violations on the plotted series.
+        out_of_control_mask = self._detect_out_of_control(plot_series)
+        self._out_of_control_mask = out_of_control_mask
+
+        self._render_plots(
+            plot_series,
+            range_series,
+            out_of_control_mask,
+            mode,
+            lsl,
+            usl,
+        )
+        stats_summary = self._calculate_summary_statistics(combined["value"])
         self._populate_tree(self.summary_tree, stats_summary)
-        capability = self._calculate_capability(transformed, lsl, usl)
+        capability = self._calculate_capability(combined["value"], lsl, usl)
         capability_summary = self._format_capability(capability)
         self._populate_tree(self.capability_tree, capability_summary)
 
+        # 7) Refresh tabular output and guidance to close the loop for the user.
         suggestions = self._generate_suggestions(
-            transformed,
+            combined["value"],
             normality_passed,
             lsl,
             usl,
@@ -425,6 +751,7 @@ class QualityApp(tk.Tk):
             bool(filter_column),
             self._raw_df,
             data_column,
+            int(out_of_control_mask.sum()),
         )
         self._update_suggestions(suggestions)
 
@@ -531,6 +858,84 @@ class QualityApp(tk.Tk):
         ]
         return stats_items
 
+    def _detect_out_of_control(self, data: pd.Series) -> pd.Series:
+        """Implement a small subset of Western Electric rules for quick stability checks."""
+        mask = pd.Series(False, index=data.index)
+        sample = data.dropna()
+        if sample.empty:
+            return mask
+        mean = sample.mean()
+        std = sample.std(ddof=1)
+        if std == 0 or math.isnan(std):
+            return mask
+
+        series = sample
+        z_scores = (series - mean) / std
+        rule1 = z_scores.abs() >= 3
+        mask.loc[rule1.index] |= rule1
+
+        above = series > mean
+        below = series < mean
+        rule2 = self._flag_consecutive(above, 8) | self._flag_consecutive(below, 8)
+        mask.loc[rule2.index] |= rule2
+
+        rule3 = self._flag_trend(series, length=6)
+        mask.loc[rule3.index] |= rule3
+
+        return mask.reindex(data.index, fill_value=False)
+
+    def _build_plot_series(self, index_series: pd.Series, values: pd.Series) -> pd.Series:
+        """Prepare the series displayed in the run chart, averaging by day when indexed by dates."""
+
+        frame = pd.DataFrame({"index": index_series, "value": values}).dropna(subset=["value"])
+        if frame.empty:
+            return pd.Series(dtype=float)
+
+        if np.issubdtype(frame["index"].dtype, np.datetime64):
+            frame["index"] = pd.to_datetime(frame["index"])
+            frame = frame.sort_values("index")
+            daily = frame.groupby(frame["index"].dt.normalize())["value"].mean()
+            return daily.dropna()
+
+        return pd.Series(frame["value"].values, index=frame["index"].values)
+
+    def _build_range_series(
+        self,
+        plot_series: pd.Series,
+        mode: str,
+        range_source: Optional[pd.Series],
+    ) -> Optional[pd.Series]:
+        """Derive the companion range series for I-MR or average-range charts."""
+
+        if mode == "grouped" and range_source is not None:
+            return range_source.dropna()
+
+        if len(plot_series) <= 1:
+            return None
+
+        return plot_series.diff().abs().dropna()
+
+    def _build_timeframe_label(self, plot_series: pd.Series) -> str:
+        """Compose the timeframe string used in report headings."""
+
+        start_input = self.start_date_var.get().strip()
+        end_input = self.end_date_var.get().strip()
+        if start_input or end_input:
+            if start_input and end_input and start_input == end_input:
+                return start_input
+            if start_input and end_input:
+                return f"{start_input} to {end_input}"
+            return start_input or end_input
+
+        if isinstance(plot_series.index, pd.DatetimeIndex) and not plot_series.empty:
+            start = plot_series.index.min().date()
+            end = plot_series.index.max().date()
+            if start == end:
+                return start.strftime("%Y-%m-%d")
+            return f"{start.strftime('%Y-%m-%d')} to {end.strftime('%Y-%m-%d')}"
+
+        return "all samples"
+
     def _calculate_capability(
         self, data: pd.Series, lsl: Optional[float], usl: Optional[float]
     ) -> CapabilityResult:
@@ -586,50 +991,145 @@ class QualityApp(tk.Tk):
     # ------------------------------------------------############### Plots --
     def _render_plots(
         self,
-        x_values: pd.Series,
-        y_values: pd.Series,
+        plot_series: pd.Series,
+        range_series: Optional[pd.Series],
+        out_of_control_mask: pd.Series,
+        mode: str,
         lsl: Optional[float],
         usl: Optional[float],
     ) -> None:
+        """Refresh the run, histogram, and range charts with the latest analysis results."""
         self.ax_run.clear()
         self.ax_hist.clear()
+        self.ax_range.clear()
 
-        x = pd.Series(range(len(y_values))) if x_values.empty else x_values.reset_index(drop=True)
+        plot_series = plot_series.dropna()
+        ooc_flags = out_of_control_mask.reindex(plot_series.index, fill_value=False)
+        prepared_range = range_series.dropna() if isinstance(range_series, pd.Series) else range_series
+
+        self._draw_run_hist_range(
+            self.ax_run,
+            self.ax_hist,
+            self.ax_range,
+            plot_series,
+            prepared_range,
+            ooc_flags,
+            mode,
+            lsl,
+            usl,
+        )
+
+    def _draw_run_hist_range(
+        self,
+        ax_run,
+        ax_hist,
+        ax_range,
+        plot_series: pd.Series,
+        range_series: Optional[pd.Series],
+        out_of_control_flags: pd.Series,
+        mode: str,
+        lsl: Optional[float],
+        usl: Optional[float],
+    ) -> None:
+        """Plot the three headline visuals that summarise stability and distribution."""
+        values = plot_series.values
+        index = plot_series.index
+        mean = float(np.mean(values)) if len(values) else 0.0
+        std = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
+
         axis_label = self.index_column_var.get() or "Sample"
+        if isinstance(index, pd.DatetimeIndex):
+            x_values = index.to_pydatetime()
+            axis_label = axis_label or "Date"
+        else:
+            try:
+                x_values = index.astype(float)
+            except (TypeError, ValueError):
+                x_values = np.arange(len(values))
 
-        self.ax_run.plot(x, y_values, marker="o", linewidth=1.5)
-        self.ax_run.set_title("Run chart")
-        self.ax_run.set_xlabel(axis_label)
-        self.ax_run.set_ylabel("Value")
+        ax_run.plot(
+            x_values,
+            values,
+            color="steelblue",
+            linewidth=1.4,
+            marker="o",
+            alpha=0.75,
+        )
+        flag_array = out_of_control_flags.reindex(plot_series.index, fill_value=False).to_numpy()
+        if flag_array.any():
+            ax_run.scatter(
+                np.asarray(x_values)[flag_array],
+                values[flag_array],
+                color="red",
+                label="Out of control",
+                zorder=4,
+            )
+        ax_run.set_title("Run chart")
+        ax_run.set_xlabel(axis_label)
+        ax_run.set_ylabel("Value")
         if lsl is not None:
-            self.ax_run.axhline(lsl, color="red", linestyle="--", label="LSL")
+            ax_run.axhline(lsl, color="crimson", linestyle="--", label="LSL")
         if usl is not None:
-            self.ax_run.axhline(usl, color="red", linestyle="--", label="USL")
-        mean = y_values.mean()
-        self.ax_run.axhline(mean, color="green", linestyle=":", label="Mean")
-        self.ax_run.legend(loc="upper right")
+            ax_run.axhline(usl, color="crimson", linestyle="--", label="USL")
+        ax_run.axhline(mean, color="forestgreen", linestyle=":", label="Center line")
+        if std and not np.isclose(std, 0):
+            ax_run.axhline(mean + 3 * std, color="gray", linestyle="--", label="UCL")
+            ax_run.axhline(mean - 3 * std, color="gray", linestyle="--", label="LCL")
+        ax_run.legend(loc="upper right")
 
-        counts, bins, _ = self.ax_hist.hist(y_values, bins="auto", alpha=0.7, color="steelblue")
-        self.ax_hist.set_title("Histogram with normal fit")
-        self.ax_hist.set_xlabel("Value")
-        self.ax_hist.set_ylabel("Frequency")
+        counts, bins, _ = ax_hist.hist(values, bins="auto", alpha=0.7, color="steelblue")
+        ax_hist.set_title("Histogram with normal fit")
+        ax_hist.set_xlabel("Value")
+        ax_hist.set_ylabel("Frequency")
         if lsl is not None:
-            self.ax_hist.axvline(lsl, color="red", linestyle="--", label="LSL")
+            ax_hist.axvline(lsl, color="crimson", linestyle="--", label="LSL")
         if usl is not None:
-            self.ax_hist.axvline(usl, color="red", linestyle="--", label="USL")
-        mu, sigma = y_values.mean(), y_values.std(ddof=1)
-        if not np.isclose(sigma, 0):
+            ax_hist.axvline(usl, color="crimson", linestyle="--", label="USL")
+        if not np.isclose(std, 0) and len(bins) > 1:
             density_x = np.linspace(bins[0], bins[-1], 200)
-            density_y = stats.norm.pdf(density_x, mu, sigma)
-            bin_width = np.diff(bins).mean() if len(bins) > 1 else 1
-            self.ax_hist.plot(
+            density_y = stats.norm.pdf(density_x, mean, std)
+            bin_width = np.diff(bins).mean()
+            ax_hist.plot(
                 density_x,
-                density_y * bin_width * len(y_values),
+                density_y * bin_width * len(values),
                 color="orange",
                 label="Normal fit",
             )
-        self.ax_hist.legend(loc="upper right")
+        ax_hist.legend(loc="upper right")
 
+        ax_range.set_title("Moving range" if mode == "individual" else "Subgroup range")
+        ax_range.set_xlabel("Sample")
+        ax_range.set_ylabel("Range")
+        if range_series is not None and not range_series.empty:
+            range_values = (
+                range_series.reset_index(drop=True)
+                if isinstance(range_series, pd.Series)
+                else pd.Series(range_series)
+            )
+            x_range = (
+                np.arange(1, len(range_values) + 1)
+                if mode == "individual"
+                else np.arange(len(range_values))
+            )
+            ax_range.plot(
+                x_range,
+                range_values,
+                color="slateblue",
+                marker="s",
+                linewidth=1.2,
+            )
+            avg_range = range_values.mean()
+            ax_range.axhline(avg_range, color="forestgreen", linestyle=":", label="Average range")
+            ax_range.legend(loc="upper right")
+        else:
+            ax_range.text(
+                0.5,
+                0.5,
+                "Insufficient data",
+                transform=ax_range.transAxes,
+                ha="center",
+                va="center",
+            )
     # -------------------------------------------------------------- Helpers --
     def _populate_tree(self, tree: ttk.Treeview, rows: Iterable[Tuple[str, str]]) -> None:
         for item in tree.get_children():
@@ -653,6 +1153,24 @@ class QualityApp(tk.Tk):
             self.suggestion_text.insert(tk.END, f"• {line}\n")
         self.suggestion_text.configure(state=tk.DISABLED)
 
+    def _refresh_manual_entries(self) -> None:
+        if not hasattr(self, "manual_tree"):
+            return
+        for item in self.manual_tree.get_children():
+            self.manual_tree.delete(item)
+        if not self._manual_entry_columns:
+            return
+        # Keep a rolling view of the most recent manual additions for quick auditing.
+        for entry in self._manual_entries[-200:]:
+            values = [self._format_cell(entry.get(col, "")) for col in self._manual_entry_columns]
+            self.manual_tree.insert("", tk.END, values=values)
+
+    @staticmethod
+    def _format_cell(value: object) -> str:
+        if isinstance(value, pd.Timestamp):
+            return value.strftime("%Y-%m-%d %H:%M")
+        return "" if value is None or (isinstance(value, float) and math.isnan(value)) else str(value)
+
     def _generate_suggestions(
         self,
         data: pd.Series,
@@ -663,6 +1181,7 @@ class QualityApp(tk.Tk):
         filtered: bool,
         raw_df: Optional[pd.DataFrame],
         data_column: str,
+        out_of_control_count: int,
     ) -> Iterable[str]:
         suggestions = []
         count = data.count()
@@ -688,6 +1207,11 @@ class QualityApp(tk.Tk):
         if out_of_spec:
             suggestions.append(f"There are {out_of_spec} points outside the specification limits.")
 
+        if out_of_control_count:
+            suggestions.append(
+                f"Detected {out_of_control_count} points breaching control rules. Investigate special causes."
+            )
+
         if raw_df is not None:
             candidate_columns = [
                 col
@@ -708,6 +1232,53 @@ class QualityApp(tk.Tk):
             suggestions.append("Data meets basic checks. Explore stratification by filters or add control charts.")
         return suggestions
 
+    @staticmethod
+    def _flag_consecutive(condition: pd.Series, length: int) -> pd.Series:
+        values = condition.astype(bool).to_numpy()
+        result = np.zeros_like(values, dtype=bool)
+        streak = 0
+        for idx, flag in enumerate(values):
+            if flag:
+                streak += 1
+                if streak >= length:
+                    start = idx - length + 1
+                    result[start : idx + 1] = True
+            else:
+                streak = 0
+        return pd.Series(result, index=condition.index)
+
+    @staticmethod
+    def _flag_trend(series: pd.Series, length: int) -> pd.Series:
+        clean = series.dropna()
+        if clean.empty:
+            return pd.Series(False, index=series.index)
+        values = clean.to_numpy()
+        inc = np.zeros(len(values), dtype=bool)
+        dec = np.zeros(len(values), dtype=bool)
+        inc_streak = 1
+        dec_streak = 1
+        for idx in range(1, len(values)):
+            if values[idx] > values[idx - 1]:
+                inc_streak += 1
+                dec_streak = 1
+            elif values[idx] < values[idx - 1]:
+                dec_streak += 1
+                inc_streak = 1
+            else:
+                inc_streak = dec_streak = 1
+
+            if inc_streak >= length:
+                start = idx - inc_streak + 1
+                inc[start : idx + 1] = True
+            if dec_streak >= length:
+                start = idx - dec_streak + 1
+                dec[start : idx + 1] = True
+
+        mask = inc | dec
+        trend_series = pd.Series(False, index=series.index)
+        trend_series.loc[clean.index] = mask
+        return trend_series
+
     def _parse_date(self, text: str) -> Optional[pd.Timestamp]:
         text = text.strip()
         if not text:
@@ -724,6 +1295,44 @@ class QualityApp(tk.Tk):
             return float(value)
         except (TypeError, ValueError):
             return None
+
+    def _coerce_to_dtype(self, text: str, series: pd.Series, column: str) -> Optional[object]:
+        """Convert manual entry text into the dtype used by the source dataframe."""
+
+        if np.issubdtype(series.dtype, np.datetime64):
+            parsed = self._parse_date(text)
+            if parsed is None:
+                return None
+            return parsed
+
+        if ptypes.is_bool_dtype(series.dtype):
+            lowered = text.lower()
+            if lowered in {"true", "1", "yes", "y"}:
+                return True
+            if lowered in {"false", "0", "no", "n"}:
+                return False
+            messagebox.showwarning("Value error", f"Column {column} expects a boolean value.")
+            return None
+
+        if ptypes.is_numeric_dtype(series.dtype):
+            try:
+                return float(text)
+            except ValueError:
+                messagebox.showwarning("Value error", f"Column {column} expects a numeric value.")
+                return None
+
+        return text
+
+    def _save_dataset(self) -> None:
+        if self._data_path is None or self._raw_df is None:
+            return
+        try:
+            if self._data_path.suffix.lower() == ".csv":
+                self._raw_df.to_csv(self._data_path, index=False)
+            elif self._data_path.suffix.lower() in {".xlsx", ".xls"}:
+                self._raw_df.to_excel(self._data_path, index=False)
+        except Exception as exc:  # pragma: no cover - GUI feedback path
+            messagebox.showerror("Save error", f"Could not update file:\n{exc}")
 
 
 def launch() -> None:
