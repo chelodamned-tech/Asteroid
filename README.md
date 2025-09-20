@@ -18,6 +18,8 @@ This repository now hosts two independent Python applications:
 - surface contextual suggestions for data collection improvements and follow-up analysis ideas
 - record new measurements manually from the lab floor, append them to the source dataset, and regenerate the analysis in real time
 - export a one-page PDF report summarising charts, statistics, capability, and recommendations for easy sharing
+- manage studies with the new `File` menu, saving and reopening `.qtk` sessions without rebuilding your selections
+- switch to the Pareto Analysis module to profile categorical drivers and export focused Pareto reports
 
 ### Getting started
 

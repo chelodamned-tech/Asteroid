@@ -1,10 +1,12 @@
+import json
 import math
+import warnings
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox, ttk
-from typing import Iterable, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -15,6 +17,8 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib import gridspec
 from scipy import stats
+
+APP_VERSION = "0.2.0"
 
 
 @dataclass
@@ -44,6 +48,7 @@ class QualityApp(tk.Tk):
         self._out_of_control_mask: Optional[pd.Series] = None
         self._normality_passed: Optional[bool] = None
         self._chart_series: Optional[pd.Series] = None
+        self._session_path: Optional[Path] = None
 
         self.file_var = tk.StringVar()
         self.data_column_var = tk.StringVar()
@@ -64,6 +69,7 @@ class QualityApp(tk.Tk):
         self.normality_label_var = tk.StringVar(value="Normality: —")
 
         plt.style.use("seaborn-v0_8-darkgrid")
+        self._build_menus()
         self._build_layout()
 
     # ------------------------------------------------------------------ UI --
@@ -111,6 +117,44 @@ class QualityApp(tk.Tk):
         self._build_stats_tables(stats_frame)
         self._build_suggestion_panel(left_frame)
         self._build_manual_entry_panel(right_frame)
+
+    def _build_menus(self) -> None:
+        menu_bar = tk.Menu(self)
+
+        file_menu = tk.Menu(menu_bar, tearoff=False)
+        file_menu.add_command(label="New analysis", accelerator="Ctrl+N", command=self._handle_new_analysis)
+        file_menu.add_command(label="Open analysis…", accelerator="Ctrl+O", command=self._handle_open_session)
+        file_menu.add_command(label="Save", accelerator="Ctrl+S", command=self._handle_save_session)
+        file_menu.add_command(
+            label="Save analysis as…",
+            accelerator="Ctrl+Shift+S",
+            command=self._handle_save_session_as,
+        )
+        file_menu.add_separator()
+        file_menu.add_command(label="Export PDF report", command=self._handle_export_report)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", accelerator="Ctrl+Q", command=self.destroy)
+        menu_bar.add_cascade(label="File", menu=file_menu)
+
+        module_menu = tk.Menu(menu_bar, tearoff=False)
+        module_menu.add_command(label="SPC – Analysis", command=self._focus_spc_module)
+        module_menu.add_command(label="Pareto Analysis", command=self._open_pareto_module)
+        menu_bar.add_cascade(label="Modules", menu=module_menu)
+
+        help_menu = tk.Menu(menu_bar, tearoff=False)
+        help_menu.add_command(label="View README", command=self._show_readme)
+        help_menu.add_command(label="Statistics reference", command=self._show_statistics_reference)
+        help_menu.add_command(label="Chart interpretation guide", command=self._show_interpretation_guide)
+        help_menu.add_separator()
+        help_menu.add_command(label="About", command=self._show_about)
+        menu_bar.add_cascade(label="Help", menu=help_menu)
+
+        self.config(menu=menu_bar)
+        self.bind_all("<Control-n>", lambda _event: self._handle_new_analysis())
+        self.bind_all("<Control-o>", lambda _event: self._handle_open_session())
+        self.bind_all("<Control-s>", lambda _event: self._handle_save_session())
+        self.bind_all("<Control-S>", lambda _event: self._handle_save_session_as())
+        self.bind_all("<Control-q>", lambda _event: self.destroy())
 
     def _build_file_controls(self, parent: ttk.Frame) -> None:
         file_frame = ttk.LabelFrame(parent, text="Dataset")
@@ -324,21 +368,26 @@ class QualityApp(tk.Tk):
         )
         if not path:
             return
+        if self._load_dataset_from_path(path):
+            self._session_path = None
+
+    def _load_dataset_from_path(self, path: str) -> bool:
         try:
             if path.lower().endswith((".xlsx", ".xls")):
-                df = pd.read_excel(path)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    df = pd.read_excel(path)
             else:
                 df = pd.read_csv(path)
         except Exception as exc:  # pragma: no cover - GUI feedback path
             messagebox.showerror("File error", f"Could not open file:\n{exc}")
-            return
+            return False
 
         if df.empty:
             messagebox.showwarning("Empty dataset", "The selected file has no rows.")
-            return
+            return False
 
-        df = df.dropna(axis=0, how="all")
-        df = df.reset_index(drop=True)
+        df = df.dropna(axis=0, how="all").reset_index(drop=True)
 
         self._raw_df = df
         self._data_path = Path(path)
@@ -348,6 +397,396 @@ class QualityApp(tk.Tk):
         self._refresh_manual_entries()
         self.manual_status_var.set("")
         self._run_analysis()
+        return True
+
+    def _handle_new_analysis(self) -> None:
+        if self._analysis_df is not None and not self._analysis_df.empty:
+            confirm = messagebox.askyesno(
+                "New analysis",
+                "Clear the current analysis? Unsaved changes will be lost.",
+            )
+            if not confirm:
+                return
+
+        self._raw_df = None
+        self._analysis_df = None
+        self._transformed_data = None
+        self._range_series = None
+        self._out_of_control_mask = None
+        self._chart_series = None
+        self._data_path = None
+        self._session_path = None
+        self._manual_entries.clear()
+
+        self.file_var.set("")
+        for var in (
+            self.data_column_var,
+            self.index_column_var,
+            self.group_column_var,
+            self.filter_column_var,
+            self.filter_value_var,
+            self.transformation_var,
+            self.lower_spec_var,
+            self.upper_spec_var,
+            self.start_date_var,
+            self.end_date_var,
+        ):
+            var.set("")
+        self.transformation_var.set("None")
+        self.group_mode_var.set("individual")
+        self.normality_label_var.set("Normality: —")
+        self.manual_status_var.set("")
+
+        self._populate_column_selectors([])
+        self._refresh_manual_entries()
+        self._clear_tables()
+        self._clear_plots()
+        self._update_suggestions(["Load a dataset to begin a new analysis."])
+
+    def _handle_save_session(self) -> None:
+        if self._session_path is None:
+            self._handle_save_session_as()
+            return
+        self._write_session_to_path(self._session_path)
+
+    def _handle_save_session_as(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save analysis",
+            defaultextension=".qtk",
+            filetypes=[("Quality Toolkit", "*.qtk")],
+        )
+        if not path:
+            return
+        self._session_path = Path(path)
+        self._write_session_to_path(self._session_path)
+
+    def _handle_open_session(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Open analysis",
+            filetypes=[("Quality Toolkit", "*.qtk")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                state = json.load(fh)
+        except Exception as exc:  # pragma: no cover - GUI feedback path
+            messagebox.showerror("Open analysis", f"Could not open file:\n{exc}")
+            return
+
+        if state.get("module") != "SPC-Analysis":
+            messagebox.showwarning(
+                "Unsupported module",
+                "This session was saved for a different module.",
+            )
+            return
+        if not self._load_session_state(state.get("data", {})):
+            return
+        self._session_path = Path(path)
+
+    def _write_session_to_path(self, path: Path) -> None:
+        if self._raw_df is None or self._analysis_df is None:
+            messagebox.showinfo("Save analysis", "Load and analyze data before saving.")
+            return
+        try:
+            payload = {
+                "module": "SPC-Analysis",
+                "version": APP_VERSION,
+                "timestamp": datetime.now().isoformat(),
+                "data": self._serialize_state(),
+            }
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            messagebox.showinfo("Save analysis", f"Analysis saved to {path}")
+        except Exception as exc:  # pragma: no cover - GUI feedback path
+            messagebox.showerror("Save analysis", f"Could not save file:\n{exc}")
+
+    def _handle_export_report(self) -> None:
+        """Render the current SPC analysis into a one-page PDF summary."""
+        if self._analysis_df is None or self._analysis_df.empty:
+            messagebox.showinfo("No analysis", "Run an analysis before exporting a report.")
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="Export PDF report",
+            defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf")],
+            initialfile="quality_analysis_report.pdf",
+        )
+        if not path:
+            return
+
+        y_series = self._analysis_df["value"]
+        range_series = self._range_series
+        ooc_mask = self._out_of_control_mask
+        plot_series = self._chart_series if self._chart_series is not None else pd.Series(dtype=float)
+        if plot_series.empty and not self._analysis_df.empty:
+            plot_series = self._build_plot_series(self._analysis_df["index"], y_series)
+        mode = self.group_mode_var.get()
+        lsl = self._parse_float(self.lower_spec_var.get())
+        usl = self._parse_float(self.upper_spec_var.get())
+        normality_passed = self._normality_passed if self._normality_passed is not None else True
+        filtered = bool(self.filter_column_var.get())
+        data_column = self.data_column_var.get() or "value"
+        ooc_series = (
+            ooc_mask.reindex(plot_series.index, fill_value=False)
+            if ooc_mask is not None and not plot_series.empty
+            else pd.Series(False, index=plot_series.index)
+        )
+        ooc_count = int(ooc_series.sum()) if not ooc_series.empty else 0
+
+        stats_summary = list(self._calculate_summary_statistics(y_series))
+        capability = self._calculate_capability(y_series, lsl, usl)
+        capability_summary = list(self._format_capability(capability))
+        suggestions = list(
+            self._generate_suggestions(
+                y_series,
+                normality_passed,
+                lsl,
+                usl,
+                capability,
+                filtered,
+                self._raw_df,
+                data_column,
+                ooc_count,
+            )
+        )
+
+        timeframe = self._build_timeframe_label(plot_series)
+
+        try:
+            fig = Figure(figsize=(11.69, 8.27))
+            gs = gridspec.GridSpec(
+                2,
+                2,
+                figure=fig,
+                width_ratios=[3, 2],
+                height_ratios=[3, 2],
+                wspace=0.35,
+                hspace=0.4,
+            )
+            ax_run = fig.add_subplot(gs[0, 0])
+            ax_hist = fig.add_subplot(gs[0, 1])
+            ax_range = fig.add_subplot(gs[1, 0])
+            ax_text = fig.add_subplot(gs[1, 1])
+            ax_text.axis("off")
+
+            self._draw_run_hist_range(
+                ax_run,
+                ax_hist,
+                ax_range,
+                plot_series,
+                range_series,
+                ooc_series,
+                mode,
+                lsl,
+                usl,
+            )
+
+            text_lines = [
+                f"Dataset: {Path(self.file_var.get()).name if self.file_var.get() else 'Manual'}",
+                f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+                f"Normality: {self.normality_label_var.get()}",
+                "",
+                "Summary statistics:",
+            ]
+            text_lines.extend([f"  • {metric}: {value}" for metric, value in stats_summary])
+            text_lines.append("")
+            text_lines.append("Capability indices:")
+            text_lines.extend([f"  • {metric}: {value}" for metric, value in capability_summary])
+            text_lines.append("")
+            text_lines.append("Recommendations:")
+            text_lines.extend([f"  • {line}" for line in suggestions])
+
+            ax_text.text(
+                0.0,
+                1.0,
+                "\n".join(text_lines),
+                va="top",
+                ha="left",
+                fontsize=9,
+            )
+
+            fig.suptitle(
+                f"Analysis of {data_column} for {timeframe}",
+                fontsize=16,
+                fontweight="bold",
+            )
+
+            with PdfPages(path) as pdf:
+                pdf.savefig(fig, bbox_inches="tight")
+            messagebox.showinfo("Report saved", f"Report saved to {path}")
+        except Exception as exc:  # pragma: no cover - GUI feedback path
+            messagebox.showerror("Export error", f"Could not create report:\n{exc}")
+
+    def _serialize_state(self) -> Dict[str, Any]:
+        return {
+            "dataset_path": str(self._data_path) if self._data_path else None,
+            "data_column": self.data_column_var.get(),
+            "index_column": self.index_column_var.get(),
+            "group_mode": self.group_mode_var.get(),
+            "group_column": self.group_column_var.get(),
+            "filter_column": self.filter_column_var.get(),
+            "filter_value": self.filter_value_var.get(),
+            "start_date": self.start_date_var.get(),
+            "end_date": self.end_date_var.get(),
+            "transformation": self.transformation_var.get(),
+            "lower_spec": self.lower_spec_var.get(),
+            "upper_spec": self.upper_spec_var.get(),
+            "manual_entries": [self._serialise_manual_entry(entry) for entry in self._manual_entries],
+        }
+
+    def _serialise_manual_entry(self, entry: Dict[str, object]) -> Dict[str, object]:
+        serialised: Dict[str, object] = {}
+        for key, value in entry.items():
+            if isinstance(value, (pd.Timestamp, datetime)):
+                serialised[key] = pd.Timestamp(value).isoformat()
+            elif isinstance(value, float) and math.isnan(value):
+                serialised[key] = None
+            else:
+                serialised[key] = value
+        return serialised
+
+    def _load_session_state(self, data: Dict[str, Any]) -> bool:
+        dataset_path = data.get("dataset_path")
+        if dataset_path:
+            dataset_path = str(dataset_path)
+            if not Path(dataset_path).exists():
+                messagebox.showwarning(
+                    "Missing dataset",
+                    f"Dataset {dataset_path} not found. Update the path and reopen.",
+                )
+                return False
+            if not self._load_dataset_from_path(dataset_path):
+                return False
+        else:
+            self._handle_new_analysis()
+            return False
+
+        # Restore user selections.
+        for var, key in (
+            (self.data_column_var, "data_column"),
+            (self.index_column_var, "index_column"),
+            (self.group_column_var, "group_column"),
+            (self.filter_column_var, "filter_column"),
+            (self.filter_value_var, "filter_value"),
+            (self.start_date_var, "start_date"),
+            (self.end_date_var, "end_date"),
+            (self.lower_spec_var, "lower_spec"),
+            (self.upper_spec_var, "upper_spec"),
+        ):
+            value = data.get(key)
+            if value is not None:
+                var.set(value)
+        transformation = data.get("transformation") or "None"
+        self.transformation_var.set(transformation)
+        self.group_mode_var.set(data.get("group_mode", "individual"))
+
+        filter_column = self.filter_column_var.get()
+        if filter_column:
+            self._handle_filter_column_change(None)
+            filter_value = data.get("filter_value")
+            if filter_value:
+                self.filter_value_var.set(filter_value)
+
+        manual_entries = data.get("manual_entries", [])
+        if manual_entries:
+            for entry in manual_entries:
+                if not isinstance(entry, dict):
+                    continue
+                cleaned: Dict[str, object] = {}
+                for column in self._raw_df.columns:
+                    if column not in entry:
+                        cleaned[column] = np.nan
+                        continue
+                    value = entry[column]
+                    if value is None:
+                        cleaned[column] = np.nan
+                        continue
+                    if isinstance(value, str) and self._raw_df[column].dtype.kind == "M":
+                        try:
+                            cleaned[column] = pd.to_datetime(value)
+                        except ValueError:
+                            cleaned[column] = pd.NaT
+                    else:
+                        cleaned[column] = value
+                self._raw_df = pd.concat([self._raw_df, pd.DataFrame([cleaned])], ignore_index=True)
+                self._manual_entries.append(cleaned)
+            self._refresh_manual_entries()
+            self._save_dataset()
+
+        self._run_analysis()
+        return True
+
+    def _focus_spc_module(self) -> None:
+        self.lift()
+        self.deiconify()
+        self.focus_force()
+
+    def _open_pareto_module(self) -> None:
+        if getattr(self, "_pareto_window", None) is not None:
+            try:
+                if self._pareto_window.winfo_exists():
+                    self._pareto_window.lift()
+                    self._pareto_window.focus_force()
+                    return
+            except tk.TclError:
+                self._pareto_window = None
+        self._pareto_window = ParetoWindow(self)
+
+    def _show_readme(self) -> None:
+        readme_path = Path(__file__).resolve().parents[1] / "README.md"
+        if not readme_path.exists():
+            messagebox.showinfo("README", "README.md not found in repository.")
+            return
+        try:
+            with open(readme_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+        except Exception as exc:  # pragma: no cover - GUI feedback path
+            messagebox.showerror("README", f"Unable to open README:\n{exc}")
+            return
+        self._show_text_dialog("README", content)
+
+    def _show_statistics_reference(self) -> None:
+        content = (
+            "Key formulas used:\n\n"
+            "• Capability indices: Cp = (USL − LSL) / (6σ), Cpk = min((USL − μ), (μ − LSL)) / (3σ)\n"
+            "• Performance indices mirror capability using overall σ.\n"
+            "• Normality testing uses Shapiro-Wilk (n ≤ 5000) or D'Agostino for larger samples.\n"
+            "• Moving range is |xᵢ − xᵢ₋₁|; subgroup range is max − min within the subgroup.\n"
+            "• Control limits assume normality and are located at μ ± 3σ.\n"
+        )
+        self._show_text_dialog("Statistics reference", content)
+
+    def _show_interpretation_guide(self) -> None:
+        content = (
+            "Chart interpretation tips:\n\n"
+            "Run chart: Look for points beyond control limits, long runs on one side of the mean,"
+            " or monotonic trends. These indicate special causes requiring investigation.\n\n"
+            "Histogram: Compare the fitted normal curve to the bars. Skew or multi-modal patterns"
+            " hint at stratification or mixture. Specification markers reveal capability risk.\n\n"
+            "Range chart: Sudden spikes highlight measurement blunders or process jolts. A flat"
+            " line suggests minimal within-sample variability.\n"
+        )
+        self._show_text_dialog("Chart interpretation", content)
+
+    def _show_about(self) -> None:
+        messagebox.showinfo(
+            "About",
+            "Quality Analysis Toolkit\n"
+            f"Version {APP_VERSION}\n"
+            "Built with pandas, matplotlib, and scipy for statistical insight.",
+        )
+
+    def _show_text_dialog(self, title: str, content: str) -> None:
+        window = tk.Toplevel(self)
+        window.title(title)
+        window.geometry("720x480")
+        text = tk.Text(window, wrap="word")
+        text.insert("1.0", content)
+        text.configure(state=tk.DISABLED)
+        text.pack(fill=tk.BOTH, expand=True)
+        ttk.Button(window, text="Close", command=window.destroy).pack(pady=6)
 
     def _handle_export_report(self) -> None:
         """Render the current analysis into a one-page PDF summary."""
@@ -593,6 +1032,7 @@ class QualityApp(tk.Tk):
             return
         data_column = self.data_column_var.get()
         if not data_column:
+            messagebox.showinfo("Analyze", "Select the measurement column before analyzing.")
             self._update_suggestions(["Select a data column to start analysis."])
             return
 
@@ -755,7 +1195,7 @@ class QualityApp(tk.Tk):
         )
         self._update_suggestions(suggestions)
 
-        self.canvas.draw_idle()
+        self.canvas.draw()
 
     # --------------------------------------------------------- Calculations --
     def _apply_transformation(
@@ -1144,6 +1584,7 @@ class QualityApp(tk.Tk):
     def _clear_plots(self) -> None:
         self.ax_run.clear()
         self.ax_hist.clear()
+        self.ax_range.clear()
         self.canvas.draw_idle()
 
     def _update_suggestions(self, lines: Iterable[str]) -> None:
@@ -1334,6 +1775,360 @@ class QualityApp(tk.Tk):
         except Exception as exc:  # pragma: no cover - GUI feedback path
             messagebox.showerror("Save error", f"Could not update file:\n{exc}")
 
+
+class ParetoWindow(tk.Toplevel):
+    """Standalone window for Pareto analysis."""
+
+    def __init__(self, master: tk.Tk) -> None:
+        super().__init__(master)
+        self.title("Pareto Analysis")
+        self.geometry("1100x760")
+        self.transient(master)
+
+        self._raw_df: Optional[pd.DataFrame] = None
+        self._data_path: Optional[Path] = None
+        self._latest_table: Optional[pd.DataFrame] = None
+
+        self.file_var = tk.StringVar()
+        self.category_column_var = tk.StringVar()
+        self.value_column_var = tk.StringVar()
+        self.date_column_var = tk.StringVar()
+        self.filter_column_var = tk.StringVar()
+        self.filter_value_var = tk.StringVar()
+        self.start_date_var = tk.StringVar()
+        self.end_date_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="Load a dataset to begin.")
+
+        self._build_ui()
+
+    # ------------------------------ UI ----------------------------------
+    def _build_ui(self) -> None:
+        container = ttk.Frame(self)
+        container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        controls = ttk.LabelFrame(container, text="Source & filters")
+        controls.pack(fill=tk.X)
+
+        ttk.Button(controls, text="Open file", command=self._handle_open_file).grid(
+            row=0, column=0, padx=5, pady=5, sticky="w"
+        )
+        ttk.Label(controls, textvariable=self.file_var).grid(row=0, column=1, columnspan=3, sticky="w", padx=5)
+
+        labels = [
+            ("Category column", self.category_column_var),
+            ("Value column (optional)", self.value_column_var),
+            ("Date column", self.date_column_var),
+            ("Filter column", self.filter_column_var),
+            ("Filter value", self.filter_value_var),
+        ]
+
+        self.comboboxes: Dict[str, ttk.Combobox] = {}
+        for idx, (label_text, var) in enumerate(labels, start=1):
+            ttk.Label(controls, text=label_text).grid(row=idx, column=0, sticky="w", padx=5, pady=2)
+            box = ttk.Combobox(controls, textvariable=var, state="readonly", width=28)
+            box.grid(row=idx, column=1, sticky="w", padx=5, pady=2)
+            self.comboboxes[label_text] = box
+
+        self.comboboxes["Filter column"].bind("<<ComboboxSelected>>", self._update_filter_values)
+        controls.columnconfigure(1, weight=1)
+        controls.columnconfigure(3, weight=1)
+
+        ttk.Label(controls, text="Start date").grid(row=6, column=0, sticky="w", padx=5, pady=2)
+        ttk.Entry(controls, textvariable=self.start_date_var).grid(row=6, column=1, sticky="w", padx=5, pady=2)
+        ttk.Label(controls, text="End date").grid(row=6, column=2, sticky="w", padx=5, pady=2)
+        ttk.Entry(controls, textvariable=self.end_date_var).grid(row=6, column=3, sticky="w", padx=5, pady=2)
+
+        action_frame = ttk.Frame(controls)
+        action_frame.grid(row=7, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Button(action_frame, text="Analyze", command=self._run_analysis).pack(side=tk.LEFT)
+        ttk.Button(action_frame, text="Export PDF", command=self._export_pdf).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(action_frame, text="Close", command=self.destroy).pack(side=tk.LEFT, padx=(6, 0))
+
+        ttk.Label(controls, textvariable=self.status_var, foreground="green").grid(
+            row=8, column=0, columnspan=4, sticky="w", padx=5, pady=(4, 2)
+        )
+
+        plot_frame = ttk.Frame(container)
+        plot_frame.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
+        self.figure = Figure(figsize=(8, 5))
+        self.ax = self.figure.add_subplot(111)
+        self.canvas = FigureCanvasTkAgg(self.figure, master=plot_frame)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    # --------------------------- Data handling ---------------------------
+    def _handle_open_file(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Open dataset",
+            filetypes=[
+                ("Data files", "*.csv *.xlsx *.xls"),
+                ("CSV", "*.csv"),
+                ("Excel", "*.xlsx *.xls"),
+                ("All", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        try:
+            if path.lower().endswith((".xlsx", ".xls")):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    df = pd.read_excel(path)
+            else:
+                df = pd.read_csv(path)
+        except Exception as exc:
+            messagebox.showerror("Pareto", f"Could not open file:\n{exc}")
+            return
+        if df.empty:
+            messagebox.showwarning("Pareto", "The selected file has no rows.")
+            return
+
+        df = df.dropna(axis=0, how="all").reset_index(drop=True)
+        self._raw_df = df
+        self._data_path = Path(path)
+        self.file_var.set(path)
+        columns = df.columns.tolist()
+        for label, box in self.comboboxes.items():
+            box.configure(values=[""] + columns)
+            box.set("")
+        self.filter_value_var.set("")
+        self.status_var.set("Select the category column and click Analyze.")
+        self._latest_table = None
+        self.ax.clear()
+        self.canvas.draw_idle()
+        self._update_filter_values()
+
+    def _run_analysis(self) -> None:
+        if self._raw_df is None:
+            messagebox.showinfo("Pareto", "Load a dataset first.")
+            return
+
+        category = self.category_column_var.get()
+        if not category:
+            messagebox.showwarning("Pareto", "Select the category column to analyze.")
+            return
+
+        df = self._raw_df.copy()
+        filter_column = self.filter_column_var.get()
+        filter_value = self.filter_value_var.get()
+        if filter_column and filter_value:
+            df = df[df[filter_column].astype(str) == filter_value]
+
+        date_column = self.date_column_var.get()
+        if date_column:
+            try:
+                df[date_column] = pd.to_datetime(df[date_column])
+            except Exception:
+                messagebox.showwarning("Pareto", f"Column {date_column} could not be parsed as dates.")
+                return
+            start = self._parse_date(self.start_date_var.get())
+            end = self._parse_date(self.end_date_var.get())
+            if start:
+                df = df[df[date_column] >= start]
+            if end:
+                df = df[df[date_column] <= end]
+
+        if df.empty:
+            messagebox.showinfo("Pareto", "No data remained after filtering.")
+            return
+
+        value_column = self.value_column_var.get()
+        df = df.dropna(subset=[category])
+        if value_column:
+            numeric = pd.to_numeric(df[value_column], errors="coerce")
+            grouped = (
+                df.assign(_value=numeric)
+                .dropna(subset=["_value"])
+                .groupby(category)["_value"]
+                .sum()
+            )
+        else:
+            grouped = df.groupby(category).size()
+
+        if grouped.empty:
+            messagebox.showinfo("Pareto", "No categories to plot.")
+            return
+
+        table = grouped.sort_values(ascending=False).to_frame(name="Contribution")
+        total = float(table["Contribution"].sum())
+        if total == 0:
+            messagebox.showinfo("Pareto", "All category totals are zero; nothing to plot.")
+            return
+        top_n = 15
+        if len(table) > top_n:
+            remainder = table.iloc[top_n:]["Contribution"].sum()
+            table = table.iloc[:top_n]
+            table.loc["Other"] = remainder
+        table["Cumulative"] = table["Contribution"].cumsum()
+        table["CumulativePct"] = 100 * table["Cumulative"] / total
+        self._latest_table = table
+
+        self._draw_pareto(table, category, value_column)
+        timeframe = self._timeframe_label()
+        self.status_var.set(
+            f"Pareto computed for {len(table)} categories (Total = {total:.4g}) over {timeframe}."
+        )
+
+    # ------------------------------- Charts -------------------------------
+    def _draw_pareto(self, table: pd.DataFrame, category: str, value_column: str) -> None:
+        self.ax.clear()
+        labels = table.index.astype(str)
+        values = table["Contribution"].to_numpy()
+        cumulative_pct = table["CumulativePct"].to_numpy()
+        x = np.arange(len(labels))
+
+        bars = self.ax.bar(x, values, color="steelblue")
+        self.ax.set_title("Pareto chart")
+        self.ax.set_xlabel(category)
+        self.ax.set_ylabel("Sum" if value_column else "Count")
+        self.ax.set_xticks(x)
+        self.ax.set_xticklabels(labels, rotation=35, ha="right")
+
+        ax2 = self.ax.twinx()
+        ax2.plot(x, cumulative_pct, color="orange", marker="o", linewidth=1.5)
+        ax2.set_ylabel("Cumulative %")
+        ax2.set_ylim(0, 110)
+        ax2.axhline(80, color="gray", linestyle="--", linewidth=1)
+
+        eighty_idx = int(np.clip(np.searchsorted(cumulative_pct, 80, side="left"), 0, len(labels) - 1))
+        x_center = bars[eighty_idx].get_x() + bars[eighty_idx].get_width() / 2
+        self.ax.axvline(x_center, color="gray", linestyle="--", linewidth=1)
+        ax2.annotate(
+            "80%",
+            xy=(x_center, 80),
+            xytext=(8, -12),
+            textcoords="offset points",
+            color="gray",
+            fontsize=9,
+        )
+
+        for rect in bars:
+            height = rect.get_height()
+            self.ax.annotate(
+                f"{height:,.0f}",
+                xy=(rect.get_x() + rect.get_width() / 2, height),
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                fontsize=8,
+            )
+
+        self.figure.tight_layout()
+        self.canvas.draw()
+
+    def _export_pdf(self) -> None:
+        if self._latest_table is None or self._latest_table.empty:
+            messagebox.showinfo("Pareto", "Run an analysis before exporting.")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export Pareto PDF",
+            defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf")],
+        )
+        if not path:
+            return
+
+        timeframe = self._timeframe_label()
+        category = self.category_column_var.get()
+        value_column = self.value_column_var.get()
+
+        fig = Figure(figsize=(11.69, 8.27))
+        ax = fig.add_subplot(111)
+
+        labels = self._latest_table.index.astype(str)
+        values = self._latest_table["Contribution"].to_numpy()
+        cumulative = self._latest_table["CumulativePct"].to_numpy()
+        x = np.arange(len(labels))
+
+        bars = ax.bar(x, values, color="steelblue")
+        ax.set_title(f"Pareto chart for {category} on {timeframe}")
+        ax.set_xlabel(category)
+        ax.set_ylabel("Sum" if value_column else "Count")
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=35, ha="right")
+        ax2 = ax.twinx()
+        ax2.plot(x, cumulative, color="orange", marker="o", linewidth=1.5)
+        ax2.set_ylabel("Cumulative %")
+        ax2.set_ylim(0, 110)
+        ax2.axhline(80, color="gray", linestyle="--", linewidth=1)
+
+        eighty_idx = int(np.clip(np.searchsorted(cumulative, 80, side="left"), 0, len(labels) - 1))
+        x_center = bars[eighty_idx].get_x() + bars[eighty_idx].get_width() / 2
+        ax.axvline(x_center, color="gray", linestyle="--", linewidth=1)
+        ax2.annotate(
+            "80%",
+            xy=(x_center, 80),
+            xytext=(8, -12),
+            textcoords="offset points",
+            color="gray",
+            fontsize=9,
+        )
+
+        for rect in bars:
+            height = rect.get_height()
+            ax.annotate(
+                f"{height:,.0f}",
+                xy=(rect.get_x() + rect.get_width() / 2, height),
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                fontsize=8,
+            )
+
+        fig.tight_layout()
+        try:
+            with PdfPages(path) as pdf:
+                pdf.savefig(fig, bbox_inches="tight")
+            messagebox.showinfo("Pareto", f"Report saved to {path}")
+        except Exception as exc:
+            messagebox.showerror("Pareto", f"Could not export PDF:\n{exc}")
+
+    # ---------------------------- Helpers ---------------------------------
+    def _timeframe_label(self) -> str:
+        start = self.start_date_var.get().strip()
+        end = self.end_date_var.get().strip()
+        if start or end:
+            if start and end and start == end:
+                return start
+            if start and end:
+                return f"{start} to {end}"
+            return start or end or "all data"
+        if self._latest_table is not None and self.date_column_var.get():
+            return "selected period"
+        return "all data"
+
+    @staticmethod
+    def _parse_date(text: str) -> Optional[pd.Timestamp]:
+        text = text.strip()
+        if not text:
+            return None
+        try:
+            return pd.to_datetime(text)
+        except (ValueError, TypeError):
+            messagebox.showwarning("Pareto", f"Could not parse date: {text}")
+            return None
+
+    def _update_filter_values(self, _event: Optional[tk.Event] = None) -> None:
+        if self._raw_df is None:
+            self.comboboxes["Filter value"].configure(values=[""])
+            self.filter_value_var.set("")
+            return
+        column = self.filter_column_var.get()
+        if not column:
+            self.comboboxes["Filter value"].configure(values=[""])
+            self.filter_value_var.set("")
+            return
+        unique = (
+            self._raw_df[column]
+            .dropna()
+            .astype(str)
+            .sort_values()
+            .unique()
+            .tolist()
+        )
+        self.comboboxes["Filter value"].configure(values=[""] + unique)
+        self.filter_value_var.set("")
 
 def launch() -> None:
     app = QualityApp()

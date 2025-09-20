@@ -1,0 +1,20 @@
+{
+  "module": "SPC-Analysis",
+  "version": "0.2.0",
+  "timestamp": "2025-09-20T17:35:21.418786",
+  "data": {
+    "dataset_path": "/home/mbravoe/workspace/github.com/chelodamned-tech/Asteroid/quality_app/excels/60T Mixer Dog Bone Tensile.xlsx",
+    "data_column": "24(+) Hour Tensile (psi)",
+    "index_column": "Date ",
+    "group_mode": "grouped",
+    "group_column": "",
+    "filter_column": "Resin%",
+    "filter_value": "0.9% resin ",
+    "start_date": "2025-7",
+    "end_date": "2025-8",
+    "transformation": "None",
+    "lower_spec": "200",
+    "upper_spec": "350",
+    "manual_entries": []
+  }
+}
