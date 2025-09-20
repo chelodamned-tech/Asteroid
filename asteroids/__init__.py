@@ -1,0 +1,1 @@
+"""Asteroids arcade clone package."""

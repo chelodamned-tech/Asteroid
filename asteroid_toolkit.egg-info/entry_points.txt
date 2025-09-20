@@ -1,0 +1,2 @@
+[console_scripts]
+quality-app = quality_app.app:launch

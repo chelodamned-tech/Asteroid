@@ -1,0 +1,62 @@
+Metadata-Version: 2.4
+Name: asteroid-toolkit
+Version: 0.1.0
+Summary: Asteroids arcade clone and quality analysis GUI
+Requires-Python: >=3.12
+Description-Content-Type: text/markdown
+Requires-Dist: pygame==2.6.1
+Requires-Dist: matplotlib>=3.9.0
+Requires-Dist: numpy>=1.26.0
+Requires-Dist: pandas>=2.2.0
+Requires-Dist: scipy>=1.11.0
+Requires-Dist: openpyxl>=3.1.2
+
+# Asteroid
+
+This repository now hosts two independent Python applications:
+
+- a classic "Asteroids" arcade clone powered by `pygame`
+- a new **Quality Analysis Toolkit** that provides Minitab-like statistical insight for manufacturing and service datasets
+
+
+## Quality Analysis Toolkit
+
+### Key capabilities
+- import CSV or Excel datasets, with optional filtering on categorical columns and date ranges
+- choose the measurement column, subgrouping mode, and specification limits to drive the analysis
+- automatically build a run chart and histogram with overlaid normal distribution and spec markers
+- run Shapiro-Wilk (or D'Agostino when large) normality tests, with optional log, Box-Cox, Yeo-Johnson, or auto-selected transformations
+- compute descriptive statistics (mean, standard deviation, quartiles, shape metrics) and basic capability indices (Cp, Cpk, Pp, Ppk, estimated PPM)
+- surface contextual suggestions for data collection improvements and follow-up analysis ideas
+
+### Getting started
+
+1. **Install dependencies**
+   ```bash
+   # using uv (recommended)
+   uv sync
+
+   # or using pip
+   pip install -e .
+   ```
+2. **Launch the GUI**
+   ```bash
+   # from the repo root
+   python -m quality_app.app
+   # or use the installed entry point
+   quality-app
+   ```
+3. **Analyze your dataset**
+   - open a CSV/XLSX file, choose the measurement column, and (optionally) the time/index column
+   - define subgroup mode, specification limits, and any categorical filter or date range
+   - inspect the run chart, histogram, capability table, and the auto-generated recommendations
+
+### Tips for effective studies
+- ensure at least 30 data points before drawing capability conclusions; the app will flag short samples
+- provide both LSL and USL whenever possible for richer capability metrics
+- leverage transformations when normality assumptions fail, or export the filtered dataset for alternative charts (e.g., control charts, regression)
+- collect potential stratification variables (e.g., machine, operator, supplier) to unlock deeper insight via the built-in filters
+
+## Existing Asteroids game
+
+The original `asteroids` package remains untouched. Refer to `asteroids/README.md` for gameplay details or continue development independently from the new analytics tooling.
